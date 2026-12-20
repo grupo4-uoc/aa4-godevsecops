@@ -1,0 +1,26 @@
+# Binarios y artefactos
+/dist/
+/aa4
+/aa4-*
+*.exe
+*.test
+*.out
+coverage.*
+*.sarif
+
+# Secretos y claves: nunca al repositorio
+*.env
+.env*
+*.pem
+*.key
+deployer_ed25519*
+known_hosts
+id_*
+
+# Capturas del informe (van a la carpeta compartida, no al repo)
+capturas/
+
+# Editores y sistema
+.vscode/
+.idea/
+.DS_Store

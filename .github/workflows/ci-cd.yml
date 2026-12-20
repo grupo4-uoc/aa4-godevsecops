@@ -1,0 +1,235 @@
+# Pipeline CI/CD del grupo 4.
+#  - En cada PR: build + tests, SAST y dependencias, CodeQL.
+#  - En cada push a develop: lo mismo y despliegue automático a staging.
+#  - En cada push a main: lo mismo y despliegue a producción tras la aprobación de A.
+name: CI/CD
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop, main]
+  workflow_dispatch:
+
+# Mínimo privilegio: cada job pide solo lo que necesita.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GO_VERSION: stable
+
+jobs:
+  test:
+    name: Test y build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Formato (gofmt)
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: Análisis básico (go vet)
+        run: go vet ./...
+      - name: Tests con detector de carreras y cobertura
+        run: go test -race -coverprofile=coverage.out ./... && go tool cover -func=coverage.out | tail -1
+      - name: Build estático con versión inyectada
+        run: |
+          VERSION="${GITHUB_SHA::12}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+            -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${GITHUB_SHA}" \
+            -o "dist/aa4-${VERSION}" .
+          cd dist && sha256sum "aa4-${VERSION}" > "aa4-${VERSION}.sha256" && cat "aa4-${VERSION}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aa4-binario
+          path: dist/
+          retention-days: 30
+          if-no-files-found: error
+
+  sast:
+    name: SAST y dependencias
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write   # subir el informe de gosec a Security > Code scanning
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0       # gitleaks revisa todo el historial
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Instalar herramientas
+        run: |
+          go install github.com/securego/gosec/v2/cmd/gosec@latest
+          go install honnef.co/go/tools/cmd/staticcheck@latest
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+      - name: gosec (severidad media o superior)
+        run: gosec -severity medium -confidence medium -fmt sarif -out gosec.sarif -stdout -verbose text ./...
+      - name: Publicar resultados de gosec
+        if: always() && hashFiles('gosec.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: gosec.sarif
+          category: gosec
+      - name: staticcheck
+        if: always()
+        run: staticcheck ./...
+      - name: govulncheck (CVE en dependencias y librería estándar)
+        if: always()
+        run: govulncheck ./...
+      - name: gitleaks (secretos en el historial)
+        if: always()
+        env:
+          GITLEAKS_VERSION: 8.21.2
+        run: |
+          curl -sSfL -o gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          tar -xzf gitleaks.tar.gz gitleaks
+          ./gitleaks git --redact --verbose .
+
+  codeql:
+    name: CodeQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: go
+          queries: security-extended
+          build-mode: autobuild
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: codeql-go
+
+  deploy-staging:
+    name: Desplegar a staging
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    needs: [test, sast, codeql]
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    concurrency:
+      group: deploy-staging
+      cancel-in-progress: false
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: aa4-binario
+          path: dist
+      - name: Desplegar
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        run: bash -c "$DEPLOY_SCRIPT" despliegue staging
+        shell: bash
+    env:
+      DEPLOY_SCRIPT: |
+        set -euo pipefail
+        ENTORNO="$1"
+        VERSION="${GITHUB_SHA::12}"
+        if [ -z "${SSH_HOST:-}" ] || [ -z "${SSH_PRIVATE_KEY:-}" ] || [ -z "${SSH_KNOWN_HOSTS:-}" ]; then
+          echo "::error::Faltan secretos del entorno ${ENTORNO} (SSH_HOST, SSH_PRIVATE_KEY, SSH_KNOWN_HOSTS). Ver docs/plan-de-trabajo.md"
+          exit 1
+        fi
+        install -d -m 700 ~/.ssh
+        printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deployer && chmod 600 ~/.ssh/deployer
+        printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts && chmod 600 ~/.ssh/known_hosts
+        SSH_OPTS=(-i ~/.ssh/deployer -p "${SSH_PORT:-22}" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15)
+        SCP_OPTS=(-i ~/.ssh/deployer -P "${SSH_PORT:-22}" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15)
+        DEST="${SSH_USER:-deployer}@${SSH_HOST}"
+        scp "${SCP_OPTS[@]}" "dist/aa4-${VERSION}" "dist/aa4-${VERSION}.sha256" "${DEST}:incoming/"
+        ssh "${SSH_OPTS[@]}" "$DEST" "sudo /usr/local/sbin/aa4-deploy deploy ${ENTORNO} ${VERSION}"
+        rm -f ~/.ssh/deployer
+
+  deploy-production:
+    name: Desplegar a producción
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, sast, codeql]
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ vars.PRODUCTION_URL }}
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: aa4-binario
+          path: dist
+      - name: Desplegar
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        run: bash -c "$DEPLOY_SCRIPT" despliegue production
+        shell: bash
+    env:
+      DEPLOY_SCRIPT: |
+        set -euo pipefail
+        ENTORNO="$1"
+        VERSION="${GITHUB_SHA::12}"
+        if [ -z "${SSH_HOST:-}" ] || [ -z "${SSH_PRIVATE_KEY:-}" ] || [ -z "${SSH_KNOWN_HOSTS:-}" ]; then
+          echo "::error::Faltan secretos del entorno ${ENTORNO} (SSH_HOST, SSH_PRIVATE_KEY, SSH_KNOWN_HOSTS). Ver docs/plan-de-trabajo.md"
+          exit 1
+        fi
+        install -d -m 700 ~/.ssh
+        printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deployer && chmod 600 ~/.ssh/deployer
+        printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts && chmod 600 ~/.ssh/known_hosts
+        SSH_OPTS=(-i ~/.ssh/deployer -p "${SSH_PORT:-22}" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15)
+        SCP_OPTS=(-i ~/.ssh/deployer -P "${SSH_PORT:-22}" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15)
+        DEST="${SSH_USER:-deployer}@${SSH_HOST}"
+        scp "${SCP_OPTS[@]}" "dist/aa4-${VERSION}" "dist/aa4-${VERSION}.sha256" "${DEST}:incoming/"
+        ssh "${SSH_OPTS[@]}" "$DEST" "sudo /usr/local/sbin/aa4-deploy deploy ${ENTORNO} ${VERSION}"
+        rm -f ~/.ssh/deployer
+
+  notify:
+    name: Aviso a Discord
+    if: always() && github.event_name == 'push'
+    needs: [test, sast, codeql, deploy-staging, deploy-production]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Enviar resultado
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RESULT_STG: ${{ needs.deploy-staging.result }}
+          RESULT_PRD: ${{ needs.deploy-production.result }}
+          RESULT_CI: ${{ needs.test.result }}/${{ needs.sast.result }}/${{ needs.codeql.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "${WEBHOOK:-}" ]; then echo "::notice::DISCORD_WEBHOOK_URL no configurado, no se avisa"; exit 0; fi
+          BRANCH="${GITHUB_REF_NAME}"
+          if [ "$BRANCH" = "main" ]; then RES="$RESULT_PRD"; ENT="producción"; else RES="$RESULT_STG"; ENT="staging"; fi
+          case "$RES" in
+            success) MSG="✅ Despliegue correcto en ${ENT} · ${GITHUB_SHA::12}";;
+            skipped) MSG="⚠️ Pipeline de ${BRANCH} sin despliegue (CI: ${RESULT_CI})";;
+            *)       MSG="❌ Despliegue FALLIDO en ${ENT} · ${GITHUB_SHA::12} (${RES})";;
+          esac
+          jq -n --arg c "$MSG · ${RUN_URL}" '{content:$c}' | curl -sSf -H "Content-Type: application/json" -d @- "$WEBHOOK" >/dev/null
