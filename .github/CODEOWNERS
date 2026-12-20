@@ -2,8 +2,6 @@
 # y el autor no puede aprobar su propia PR, por eso cada ruta tiene dos:
 # el responsable y su pareja de revisión (A<->B, C<->D).
 # En GitHub gana la última regla que coincide.
-#
-# PENDIENTE: añadir el usuario de Ferran (D) en las líneas marcadas con TODO.
 
 # Por defecto: líder (A) y B
 *               @mgarciia18 @noacollazo
@@ -14,11 +12,11 @@ go.mod          @noacollazo @mgarciia18
 /static/        @noacollazo @mgarciia18
 Makefile        @noacollazo @mgarciia18
 
-# Pipeline, despliegue y scripts (C, revisa D)   TODO: segundo propietario = Ferran
-/.github/       @Bell115 @mgarciia18
-/deploy/        @Bell115 @mgarciia18
-/scripts/       @Bell115 @mgarciia18
+# Pipeline, despliegue y scripts (C, revisa D)
+/.github/       @Bell115 @ferri-uoc
+/deploy/        @Bell115 @ferri-uoc
+/scripts/       @Bell115 @ferri-uoc
 
-# Monitorización y documentación (D, revisa C)   TODO: primer propietario = Ferran
-/monitoring/    @Bell115 @mgarciia18
-/docs/          @Bell115 @mgarciia18
+# Monitorización y documentación (D, revisa C)
+/monitoring/    @ferri-uoc @Bell115
+/docs/          @ferri-uoc @Bell115
