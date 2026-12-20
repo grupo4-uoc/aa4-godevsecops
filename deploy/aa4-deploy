@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# aa4-deploy: único comando que el usuario deployer puede ejecutar con sudo.
+#   aa4-deploy deploy   <staging|production> <version>
+#   aa4-deploy rollback <staging|production>
+#   aa4-deploy status
+# Valida entorno y versión, comprueba el SHA-256, cambia de release de forma
+# atómica, hace health check y vuelve sola a la versión anterior si falla.
+set -euo pipefail
+umask 022
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+readonly BASE=/opt/aa4
+readonly INCOMING=/home/deployer/incoming
+readonly KEEP=5
+ENV_=""
+
+log() { logger -t aa4-deploy -- "$*"; echo "[aa4-deploy] $*"; }
+die() { log "ERROR: $*"; exit 1; }
+
+valid_env() { [[ "$1" == "staging" || "$1" == "production" ]] || die "entorno no válido: $1"; }
+valid_ver() { [[ "$1" =~ ^[0-9a-f]{7,40}$ ]] || die "versión no válida: $1"; }
+port_of()   { if [[ "$1" == "production" ]]; then echo 8080; else echo 8081; fi; }
+current_of(){ local l; l=$(readlink "${BASE}/$1/current" 2>/dev/null || true); if [[ -n "$l" ]]; then basename "$l"; fi; }
+history()   { echo "$(date -Is) $*" >> "${BASE}/${ENV_:?}/history.log"; }
+
+health() {
+  local port; port=$(port_of "$1")
+  for _ in $(seq 1 15); do
+    if curl -fsS --max-time 2 "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+switch_to() { # entorno version
+  ln -sfn "${BASE}/$1/releases/$2" "${BASE}/$1/current.tmp"
+  mv -Tf "${BASE}/$1/current.tmp" "${BASE}/$1/current"
+  systemctl restart "aa4@$1"
+}
+
+prune() {
+  local dir="${BASE}/${1:?}/releases" cur r
+  cur=$(current_of "$1")
+  # Conserva las KEEP releases más recientes (y siempre la actual).
+  while read -r r; do
+    [[ -n "$r" && "$r" != "$cur" ]] && rm -rf -- "${dir:?}/${r:?}"
+  done < <(ls -1t "$dir" | tail -n +$((KEEP + 1)))
+}
+
+cmd_deploy() {
+  ENV_="$1"; local ver="$2"
+  valid_env "$ENV_"; valid_ver "$ver"
+  local bin="${INCOMING}/aa4-${ver}" sum="${INCOMING}/aa4-${ver}.sha256"
+  [[ -f "$bin" && ! -L "$bin" && -f "$sum" && ! -L "$sum" ]] || die "faltan aa4-$ver y aa4-$ver.sha256 en $INCOMING (o son enlaces)"
+
+  local expected; expected=$(awk 'NR==1{print $1}' "$sum")
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || die "fichero .sha256 con formato no válido"
+
+  # Se copia primero a un directorio de root y se comprueba la copia:
+  # así nadie puede cambiar el fichero entre la comprobación y el uso.
+  local dest="${BASE}/${ENV_:?}/releases/${ver:?}"
+  rm -rf -- "${dest:?}.tmp"
+  install -d -m 0755 -o root -g root "${dest}.tmp"
+  install -m 0755 -o root -g root "$bin" "${dest}.tmp/aa4"
+  local got; got=$(sha256sum "${dest}.tmp/aa4" | awk '{print $1}')
+  if [[ "$got" != "$expected" ]]; then rm -rf -- "${dest:?}.tmp"; die "checksum incorrecto para $ver"; fi
+  rm -rf -- "${dest:?}"
+  mv -T "${dest}.tmp" "$dest"
+  rm -f -- "$bin" "$sum"
+
+  local prev; prev=$(current_of "$ENV_")
+  log "desplegando $ENV_ $ver (anterior: ${prev:-ninguna})"
+  switch_to "$ENV_" "$ver"
+
+  if health "$ENV_"; then
+    history "deploy $ver OK"
+    log "OK: $ENV_ en versión $ver"
+    prune "$ENV_"
+    return 0
+  fi
+
+  history "deploy $ver FALLIDO"
+  log "health check fallido en $ENV_ $ver: rollback automático"
+  if [[ -n "$prev" && "$prev" != "$ver" && -d "${BASE}/${ENV_}/releases/${prev}" ]]; then
+    switch_to "$ENV_" "$prev"
+    rm -rf -- "${dest:?}"
+    if health "$ENV_"; then
+      history "rollback auto $ver -> $prev OK"; log "rollback a $prev correcto"
+    else
+      history "rollback auto $ver -> $prev FALLIDO"; log "ERROR: el rollback tampoco responde"
+    fi
+  else
+    systemctl stop "aa4@${ENV_}" || true
+    rm -f -- "${BASE}/${ENV_:?}/current"
+    rm -rf -- "${dest:?}"
+    history "deploy $ver FALLIDO sin versión anterior"
+  fi
+  exit 1
+}
+
+cmd_rollback() {
+  ENV_="$1"; valid_env "$ENV_"
+  local cur prev="" v
+  cur=$(current_of "$ENV_")
+  # Última versión desplegada correctamente, distinta de la actual y que siga en disco.
+  while read -r v; do
+    if [[ "$v" != "$cur" && -d "${BASE}/${ENV_}/releases/${v}" ]]; then prev="$v"; break; fi
+  done < <(grep -E ' deploy [0-9a-f]+ OK$' "${BASE}/${ENV_}/history.log" 2>/dev/null | awk '{print $3}' | tac)
+  [[ -n "$prev" ]] || die "no hay versión anterior para $ENV_"
+  log "rollback manual $ENV_: ${cur:-ninguna} -> $prev"
+  switch_to "$ENV_" "$prev"
+  if health "$ENV_"; then
+    history "rollback manual ${cur:-ninguna} -> $prev OK"; log "OK: $ENV_ en $prev"
+  else
+    history "rollback manual ${cur:-ninguna} -> $prev FALLIDO"; die "la versión $prev no responde"
+  fi
+}
+
+cmd_status() {
+  local e
+  for e in staging production; do
+    printf '%-11s versión=%-14s servicio=%-9s releases=%s\n' "$e" "$(current_of "$e")" \
+      "$(systemctl is-active "aa4@$e" 2>/dev/null || true)" \
+      "$(ls -1 "${BASE}/$e/releases" 2>/dev/null | tr '\n' ' ')"
+  done
+}
+
+case "${1:-}" in
+  deploy)   [[ $# -eq 3 ]] || die "uso: aa4-deploy deploy <entorno> <version>"; cmd_deploy "$2" "$3" ;;
+  rollback) [[ $# -eq 2 ]] || die "uso: aa4-deploy rollback <entorno>"; cmd_rollback "$2" ;;
+  status)   cmd_status ;;
+  *) echo "uso: aa4-deploy {deploy <entorno> <version>|rollback <entorno>|status}"; exit 2 ;;
+esac

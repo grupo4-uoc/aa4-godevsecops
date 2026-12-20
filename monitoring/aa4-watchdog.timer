@@ -1,0 +1,11 @@
+[Unit]
+Description=Ejecuta el watchdog de AA4 cada minuto
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Unit=aa4-watchdog.service
+
+[Install]
+WantedBy=timers.target

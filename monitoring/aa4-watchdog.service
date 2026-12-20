@@ -1,0 +1,24 @@
+[Unit]
+Description=AA4 watchdog: comprueba la app y avisa a Discord
+After=network-online.target
+
+[Service]
+Type=oneshot
+# La URL del webhook la carga systemd (root) y el script corre sin privilegios.
+EnvironmentFile=-/etc/aa4/alert.env
+ExecStart=/usr/local/bin/aa4-watchdog
+DynamicUser=yes
+SupplementaryGroups=systemd-journal
+StateDirectory=aa4-watchdog
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native

@@ -1,0 +1,15 @@
+# Dependabot abre PRs hacia develop: pasan por el mismo pipeline y revisión.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    target-branch: develop
+    schedule:
+      interval: weekly
+    labels: [dependencias]
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: develop
+    schedule:
+      interval: weekly
+    labels: [dependencias, ci]
