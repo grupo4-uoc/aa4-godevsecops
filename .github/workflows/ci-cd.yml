@@ -249,26 +249,84 @@ jobs:
           SSH_HOST: ${{ secrets.SSH_HOST }}
           SSH_PORT: ${{ secrets.SSH_PORT }}
           SSH_USER: ${{ secrets.SSH_USER }}
-        run: bash -c "$DEPLOY_SCRIPT" despliegue production
+          SSH_BASTION_HOST: ${{ secrets.SSH_BASTION_HOST }}
+          SSH_BASTION_PORT: ${{ secrets.SSH_BASTION_PORT }}
+          SSH_BASTION_USER: ${{ secrets.SSH_BASTION_USER }}
+          SSH_BASTION_PRIVATE_KEY: ${{ secrets.SSH_BASTION_PRIVATE_KEY }}
         shell: bash
-    env:
-      DEPLOY_SCRIPT: |
-        set -euo pipefail
-        ENTORNO="$1"
-        VERSION="${GITHUB_SHA::12}"
-        if [ -z "${SSH_HOST:-}" ] || [ -z "${SSH_PRIVATE_KEY:-}" ] || [ -z "${SSH_KNOWN_HOSTS:-}" ]; then
-          echo "::error::Faltan secretos del entorno ${ENTORNO} (SSH_HOST, SSH_PRIVATE_KEY, SSH_KNOWN_HOSTS). Ver docs/plan-de-trabajo.md"
-          exit 1
-        fi
-        install -d -m 700 ~/.ssh
-        printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deployer && chmod 600 ~/.ssh/deployer
-        printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts && chmod 600 ~/.ssh/known_hosts
-        SSH_OPTS=(-i ~/.ssh/deployer -p "${SSH_PORT:-22}" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15)
-        SCP_OPTS=(-i ~/.ssh/deployer -P "${SSH_PORT:-22}" -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15)
-        DEST="${SSH_USER:-deployer}@${SSH_HOST}"
-        scp "${SCP_OPTS[@]}" "dist/aa4-${VERSION}" "dist/aa4-${VERSION}.sha256" "${DEST}:incoming/"
-        ssh "${SSH_OPTS[@]}" "$DEST" "sudo /usr/local/sbin/aa4-deploy deploy ${ENTORNO} ${VERSION}"
-        rm -f ~/.ssh/deployer
+        run: |
+          set -euo pipefail
+          umask 077
+          version="${GITHUB_SHA::12}"
+          fail() { echo "::error::$1" >&2; exit 1; }
+
+          # Detectar errores de configuración sin imprimir valores.
+          for name in SSH_HOST SSH_PORT SSH_USER SSH_PRIVATE_KEY SSH_KNOWN_HOSTS \
+                      SSH_BASTION_HOST SSH_BASTION_PORT SSH_BASTION_USER SSH_BASTION_PRIVATE_KEY; do
+            [[ -n "${!name:-}" ]] || fail "Falta el secreto $name en production."
+          done
+          for host in "$SSH_HOST" "$SSH_BASTION_HOST"; do
+            [[ "$host" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || fail "Revisa los nombres o IP de los servidores."
+          done
+          for port in "$SSH_PORT" "$SSH_BASTION_PORT"; do
+            [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || fail "Revisa los puertos SSH."
+          done
+          for user in "$SSH_USER" "$SSH_BASTION_USER"; do
+            [[ "$user" =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ ]] || fail "Revisa los usuarios SSH."
+          done
+
+          # Mantener las dos identidades separadas, incluso si falla el despliegue.
+          d=$(mktemp -d "$RUNNER_TEMP/aa4-ssh.XXXXXXXX")
+          trap 'rm -rf -- "${d:?}"' EXIT
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$d/linux1"
+          printf '%s\n' "$SSH_BASTION_PRIVATE_KEY" | tr -d '\r' > "$d/bastion"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          unset SSH_PRIVATE_KEY SSH_BASTION_PRIVATE_KEY SSH_KNOWN_HOSTS
+          key_id() { ssh-keygen -y -P '' -f "$1" | cut -d ' ' -f 1,2; }
+          target_key=$(key_id "$d/linux1") || fail "Revisa el formato y la contraseña de SSH_PRIVATE_KEY."
+          jump_key=$(key_id "$d/bastion") || fail "Revisa el formato y la contraseña de SSH_BASTION_PRIVATE_KEY."
+          [[ "$target_key" != "$jump_key" ]] || fail "Las dos claves SSH son iguales. Revisa los secretos de production."
+
+          # OpenSSH usa [host]:puerto cuando el puerto es distinto de 22.
+          check_host() {
+            local entry="$1"
+            if [[ "$2" != 22 ]]; then entry="[$1]:$2"; fi
+            ssh-keygen -F "$entry" -f "$d/known_hosts" >/dev/null || fail "Falta $3 en SSH_KNOWN_HOSTS."
+          }
+          check_host "$SSH_BASTION_HOST" "$SSH_BASTION_PORT" "el bastión"
+          check_host "$SSH_HOST" "$SSH_PORT" "Linux 1"
+
+          # SSH y SCP comparten la ruta de acceso y verifican ambos servidores.
+          cat > "$d/config" <<EOF
+          Host aa4-bastion
+              HostName $SSH_BASTION_HOST
+              Port $SSH_BASTION_PORT
+              User $SSH_BASTION_USER
+              IdentityFile "$d/bastion"
+          Host aa4-linux1
+              HostName $SSH_HOST
+              Port $SSH_PORT
+              User $SSH_USER
+              IdentityFile "$d/linux1"
+              ProxyJump aa4-bastion
+          Host *
+              BatchMode yes
+              IdentitiesOnly yes
+              IdentityAgent none
+              ForwardAgent no
+              ConnectTimeout 15
+              StrictHostKeyChecking yes
+              UserKnownHostsFile "$d/known_hosts"
+              GlobalKnownHostsFile /dev/null
+              UpdateHostKeys no
+          EOF
+
+          echo "Comprobando el acceso de deployer a Linux 1 a través del bastión"
+          ssh -F "$d/config" aa4-linux1 'sudo -n /usr/local/sbin/aa4-deploy status' >/dev/null
+          echo "Copiando el binario y su suma SHA-256"
+          scp -F "$d/config" "dist/aa4-$version" "dist/aa4-$version.sha256" aa4-linux1:incoming/
+          echo "Desplegando en producción"
+          ssh -F "$d/config" aa4-linux1 "sudo -n /usr/local/sbin/aa4-deploy deploy production $version"
 
   notify:
     name: Aviso a Discord
