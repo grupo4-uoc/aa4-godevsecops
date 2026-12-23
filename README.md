@@ -52,3 +52,5 @@ make build   # dist/aa4-<commit> + .sha256
 ```
 
 Más detalle por persona en [`docs/plan-de-trabajo.md`](docs/plan-de-trabajo.md).
+
+<!-- Prueba de recuperación DRP de staging -->
