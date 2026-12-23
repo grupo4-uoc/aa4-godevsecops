@@ -145,7 +145,7 @@ func logRequests(logger *slog.Logger, m *Metrics, next http.Handler) http.Handle
 		}
 		logger.Log(r.Context(), level, "request",
 			"method", r.Method,
-			"path", r.URL.Path,
+			"path", sanitizeLog(r.URL.Path),
 			"status", rec.status,
 			"duration_ms", time.Since(start).Milliseconds(),
 			"remote", r.RemoteAddr,
