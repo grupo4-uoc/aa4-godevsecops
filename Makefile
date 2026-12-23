@@ -4,7 +4,14 @@ COMMIT  ?= $(shell git rev-parse HEAD 2>/dev/null || echo none)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 GOBIN   := $(shell go env GOPATH)/bin
 
-.PHONY: run test sast build clean tools
+.PHONY: compile run test sast build clean tools
+
+# Objetivo por defecto: solo compila. Las herramientas que ejecutan `make`
+# sin argumentos (como el autobuild de CodeQL) no deben arrancar el servidor.
+.DEFAULT_GOAL := compile
+
+compile:
+	go build ./...
 
 run:
 	AA4_ENV=local go run .

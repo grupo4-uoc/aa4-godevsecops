@@ -24,10 +24,24 @@ Resumen operativo. La guía completa por persona está en la carpeta compartida 
 1. Datos del servidor: IP, puerto SSH, usuario con sudo, `cat /etc/os-release`, firewall, `AllowUsers`.
 2. Clave exclusiva del pipeline: `ssh-keygen -t ed25519 -f deployer_ed25519 -C "github-actions-aa4" -N ""`.
 3. En el servidor: `git clone` del repo, `scp` de `deployer_ed25519.pub` y `sudo bash deploy/setup-server.sh ~/deployer_ed25519.pub`. Hacer lo que indique la salida (AllowUsers, puerto 8080).
-4. Comprobar: `ssh -i deployer_ed25519 -p <puerto> deployer@<ip> "sudo /usr/local/sbin/aa4-deploy status"`; sin comando debe salir `PTY allocation request failed`.
-5. `ssh-keyscan -p <puerto> <ip> > known_hosts` y comparar la huella con `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`.
-6. Secretos **por entorno** (`--env staging` y `--env production`): `SSH_PRIVATE_KEY`, `SSH_KNOWN_HOSTS`, `SSH_HOST`, `SSH_PORT`, `SSH_USER=deployer`. Repo: `DISCORD_WEBHOOK_URL`. Variable opcional `PRODUCTION_URL=http://<ip>:8080`. Después borrar la clave privada del PC.
-7. Primer despliegue a staging al fusionar la PR de B. Túnel: `ssh -L 8081:127.0.0.1:8081 -p <puerto> <usuario>@<ip>`.
+4. **Acceso a staging.** GitHub Actions llega a Linux 1 por el bastión mediante `ProxyJump`. Usar una segunda clave exclusiva para el bastión, sin sesión interactiva y con el reenvío local limitado al puerto SSH de Linux 1. Autorizar la clave pública de `deployer` en Linux 1 con `restrict`. No subir claves privadas al repositorio ni incluirlas en capturas.
+5. **Identidad de los servidores.** Comparar cada huella de `ssh-keygen -lf known_hosts` con la de `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` en la consola del servidor correspondiente. Conservar en `SSH_KNOWN_HOSTS` las dos líneas completas de claves públicas verificadas. Para un puerto no estándar usar `[host]:puerto` y para el puerto 22 la dirección sin corchetes.
+6. **Secretos por entorno.** Configurar en `staging` los siguientes nueve secretos.
+
+   | Uso | Secretos |
+   | --- | --- |
+   | Linux 1 | `SSH_HOST` (IP privada), `SSH_PORT`, `SSH_USER` (`deployer`), `SSH_PRIVATE_KEY` |
+   | Bastión | `SSH_BASTION_HOST`, `SSH_BASTION_PORT`, `SSH_BASTION_USER`, `SSH_BASTION_PRIVATE_KEY` |
+   | Identidad de ambos servidores | `SSH_KNOWN_HOSTS` |
+
+   Las claves privadas deben ser distintas, completas y aptas para uso no interactivo. Retirar las copias temporales tras configurar el entorno. Producción conserva la conexión directa con sus cinco secretos originales y la aprobación manual. El aviso usa `DISCORD_WEBHOOK_URL` del repositorio. La variable `PRODUCTION_URL` sigue siendo opcional.
+
+7. **Verificación.** La PR ejecuta las comprobaciones de CI. Tras la fusión en `develop`, el job de staging valida los secretos y ejecuta `sudo -n /usr/local/sbin/aa4-deploy status` antes de copiar el binario y su suma SHA-256. Revisar el resultado del job y la versión de staging en Linux 1 con `sudo /usr/local/sbin/aa4-deploy status`. Para abrir `http://127.0.0.1:8081`, usar desde el PC las cuentas personales autorizadas y sustituir los marcadores del túnel por los datos del laboratorio.
+
+   ```bash
+   ssh -N -J <usuario-salto>@<bastion>:<puerto-salto> -L 127.0.0.1:8081:127.0.0.1:8081 -p <puerto-linux> <usuario-linux>@<ip-privada-linux>
+   ```
+
 8. `systemd-analyze security aa4@production` frente a `systemd-analyze security ssh`.
 
 ## D · Monitorización y DRP (Ferran)
