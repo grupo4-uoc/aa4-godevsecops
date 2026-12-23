@@ -2,9 +2,6 @@
 # y el autor no puede aprobar su propia PR, por eso cada ruta tiene dos:
 # el responsable y su pareja de revisión (A<->B, C<->D).
 # En GitHub gana la última regla que coincide.
-#
-# PENDIENTE: cuando Víctor (C) y Ferran (D) acepten la invitación,
-# sustituir las líneas marcadas con TODO por sus usuarios.
 
 # Por defecto: líder (A) y B
 *               @mgarciia18 @noacollazo
@@ -15,11 +12,11 @@ go.mod          @noacollazo @mgarciia18
 /static/        @noacollazo @mgarciia18
 Makefile        @noacollazo @mgarciia18
 
-# Pipeline, despliegue y scripts (C, revisa D)   TODO: @usuario-victor @usuario-ferran
-/.github/       @mgarciia18 @noacollazo
-/deploy/        @mgarciia18 @noacollazo
-/scripts/       @mgarciia18 @noacollazo
+# Pipeline, despliegue y scripts (C, revisa D)
+/.github/       @Bell115 @ferri-uoc
+/deploy/        @Bell115 @ferri-uoc
+/scripts/       @Bell115 @ferri-uoc
 
-# Monitorización y documentación (D, revisa C)   TODO: @usuario-ferran @usuario-victor
-/monitoring/    @mgarciia18 @noacollazo
-/docs/          @mgarciia18 @noacollazo
+# Monitorización y documentación (D, revisa C)
+/monitoring/    @ferri-uoc @Bell115
+/docs/          @ferri-uoc @Bell115
